@@ -335,6 +335,11 @@ function handler(req, res) {
       };
       return mock.echoDelayMs ? setTimeout(reply, mock.echoDelayMs) : reply();
     }
+    if (p === '/dataservice/device/config' && mock.longConfig) {
+      stats.longConfigReads = (stats.longConfigReads ?? 0) + 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end(mock.longConfig);
+    }
     if (mock.migration) {
       if (p === '/dataservice/template/device/config/input/' && req.method === 'POST') return send(200, TEMPLATE_INPUT);
       if (p === '/dataservice/template/config/device/mode/cli' && req.method === 'POST') {
@@ -2008,6 +2013,28 @@ r = await tool(big, 'list_devices', { all_fields: true, offset: cursor });
 check('nextOffset continues the listing', r.value?.data?.[0]?.['host-name'] === `Edge-${cursor - 6}`, r.value?.data?.[0]?.['host-name']);
 await big.close();
 mock.extraEdges = 0;
+
+// A running configuration above the response limit comes in parts that join to the exact text, from one device query.
+mock.longConfig = Array.from({ length: 30_000 }, (_, i) => `  sequence ${i} "é"`).join('\n');
+const long = await connect();
+const readConfig = (extra) => tool(long, 'call_api_operation', { operation_id: 'getDeviceRunningConfig', query: { deviceId: '192.0.2.2' }, ...extra });
+r = await readConfig({});
+const hash = r.value?.sha256;
+let joined = r.value?.text ?? '';
+let parts = 1;
+while (r.value?.truncated && parts < 20) {
+  check(`long text part ${parts} ends at a line`, joined.endsWith('\n'));
+  r = await readConfig({ offset: r.value.truncated.nextOffset });
+  joined += r.value?.text ?? '';
+  parts++;
+}
+check('long text: the parts join to the whole text', joined === mock.longConfig && parts > 2 && r.value?.sha256 === hash && r.value.page.total === joined.length, `${parts} parts`);
+check('long text: the device was read once', stats.longConfigReads === 1, String(stats.longConfigReads));
+mock.longConfig = 'hostname a\n';
+r = await readConfig({});
+check('a short text is returned as before', r.value === 'hostname a\n' || r.text === 'hostname a\n', JSON.stringify(r).slice(0, 80));
+await long.close();
+mock.longConfig = undefined;
 
 // OMP routes: filters sent to the Manager, its ~4,000-row real-time limit reported, IPv6.
 {

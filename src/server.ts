@@ -7,6 +7,7 @@
  * Exposes vManage API capabilities as MCP tools
  */
 
+import { createHash } from 'crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -68,6 +69,37 @@ function toLimitedJson(result: unknown): string {
     preview: text.slice(0, MAX_RESPONSE_CHARS / 2),
   });
 }
+
+/** One part of a text answer (a running configuration) that does not fit into one response: whole lines from `offset`,
+ *  and the hash of the whole text, so that a client can check what it joined. */
+function textPart(text: string, sha256: string, offset: number): string {
+  const budget = MAX_RESPONSE_CHARS - 600;
+  let end = Math.min(text.length, offset + budget);
+  for (;;) {
+    const line = text.lastIndexOf('\n', end - 1) + 1;
+    if (end < text.length && line > offset) end = line;
+    const size = JSON.stringify(text.slice(offset, end)).length;
+    if (size <= budget) break;
+    end = offset + Math.floor((end - offset) * (budget / size) * 0.99); // escaped characters take more room
+  }
+  const more = end < text.length;
+  return JSON.stringify({
+    text: text.slice(offset, end),
+    sha256,
+    page: { offset, returned: end - offset, total: text.length, unit: 'characters' },
+    ...(more
+      ? {
+          truncated: {
+            returned: end - offset, total: text.length, nextOffset: end, unit: 'characters',
+            reason: 'response size limit: call again with offset set to nextOffset and join the text',
+          },
+        }
+      : {}),
+  });
+}
+
+const TEXT_TTL_MS = 60_000;
+const TEXT_MAX_KEPT = 4;
 
 interface DeviceRow {
   'system-ip'?: string;
@@ -875,14 +907,25 @@ export class CatalystSdwanMCPServer {
           throw new Error('Per-call tenant selection is disabled; set VMANAGE_ALLOW_TENANT_SWITCH=true or use VMANAGE_TENANT');
         }
         const { fields, filter, offset, limit, count_by, ...toolArgs } = callArgs;
+        const textKey = JSON.stringify([tenant ?? '', name, toolArgs]);
+        const kept = typeof offset === 'number' && offset > 0 ? this.texts.get(textKey) : undefined;
+        if (kept && kept.expires > Date.now()) {
+          return { content: [{ type: 'text', text: textPart(kept.text, kept.sha256, Math.min(offset as number, kept.text.length)) }] };
+        }
         const defaultFields = name === 'list_devices' && fields === undefined && toolArgs.all_fields !== true ? DEVICE_SUMMARY_FIELDS : fields;
         const result = await this.apiService.runAsTenant(tenant as string | undefined, async () =>
           NO_ROW_OPTIONS.has(name)
             ? this.handleToolCall(name, callArgs)
             : selectRows(await this.handleToolCall(name, toolArgs), { fields: defaultFields, filter, offset, limit, count_by })
         );
+        const shaped = shapeResponse(result, Number.MAX_SAFE_INTEGER);
+        const from = typeof offset === 'number' && Number.isInteger(offset) && offset >= 0 ? offset : 0;
+        if (typeof shaped === 'string' && (from > 0 || JSON.stringify(shaped).length > MAX_RESPONSE_CHARS)) {
+          const { text, sha256 } = this.keepText(textKey, shaped);
+          return { content: [{ type: 'text', text: textPart(text, sha256, Math.min(from, text.length)) }] };
+        }
         return {
-          content: [{ type: 'text', text: toLimitedJson(shapeResponse(result, Number.MAX_SAFE_INTEGER)) }],
+          content: [{ type: 'text', text: toLimitedJson(shaped) }],
         };
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
@@ -895,6 +938,16 @@ export class CatalystSdwanMCPServer {
   }
 
   private tools: Tool[] | null = null;
+  /** Long text answers being read in parts: every part comes from one reading of the device. */
+  private texts = new Map<string, { text: string; sha256: string; expires: number }>();
+
+  private keepText(key: string, text: string): { text: string; sha256: string } {
+    const now = Date.now();
+    for (const [k, t] of this.texts) if (t.expires <= now || this.texts.size >= TEXT_MAX_KEPT) this.texts.delete(k);
+    const kept = { text, sha256: createHash('sha256').update(text).digest('hex'), expires: now + TEXT_TTL_MS };
+    this.texts.set(key, kept);
+    return kept;
+  }
   /** deploy_template_migration: per device, what step "prepare" saved; the store keeps it (masked) across restarts. */
   private migrationState = new Map<string, MigrationState>();
   private migrationStore = new MigrationStore();

@@ -326,6 +326,8 @@ Parameters marked `*` are required; all others are optional. Every `device_id` /
 
 Responses stay under 200,000 characters. A larger list is cut at a row boundary and returns `truncated: { returned, total, nextOffset }`; calling again with `offset` set to `nextOffset` continues the list. `list_devices` reads a cached inventory (60 s), which is also preloaded at startup, and returns summary fields unless `fields` or `all_fields: true` is given.
 
+A text answer above the limit (the running configuration of a Controller with a large policy, from `call_api_operation` with `getDeviceRunningConfig`) comes in parts of whole lines: `{ text, sha256, page, truncated }`, with `unit: "characters"`. Call again with `offset` set to `truncated.nextOffset` and join the `text` of every part; `sha256` is the hash of the whole text. The parts are cut from one reading of the device, kept for 60 s. A text within the limit is returned as before.
+
 ```json
 { "name": "list_devices", "arguments": { "fields": ["host-name", "system-ip"], "filter": { "device-type": "vedge" } } }
 ```
